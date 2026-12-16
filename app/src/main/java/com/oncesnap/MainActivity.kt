@@ -602,12 +602,10 @@ class MainActivity : AppCompatActivity() {
 
         tvCode.text = shareCode
 
-        val shareText = "Open my One-Time Snap in OnceSnap app:\n$shareCode\n\nTap link: oncesnap://view?c=$shareCode"
-
         btnShare.setOnClickListener {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, shareText)
+                putExtra(Intent.EXTRA_TEXT, shareCode)
             }
             startActivity(Intent.createChooser(intent, "Send One-Time Snap"))
             dialog.dismiss()
