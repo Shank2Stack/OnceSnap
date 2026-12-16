@@ -52,6 +52,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -84,18 +85,19 @@ class MainActivity : AppCompatActivity() {
     private var imageCapture: ImageCapture? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var flashEnabled = false
+    private var isCapturing = false
+    private var isBusy = false
     private lateinit var cameraExecutor: ExecutorService
 
-    // Ephemeral per-launch device session ID (never saved to disk)
     private val ephemeralDeviceId: String = UUID.randomUUID().toString()
 
-    // Active Live Session state (in-RAM only; wiped on leave/relogin)
     private var activeSessionPin: String? = null
     private var sessionJoinedAt: Long = 0L
     private var sessionPollJob: Job? = null
     private var pendingIncomingSnap: SnapRepository.IncomingSessionSnap? = null
+    private val handledSessionSnapIds: MutableSet<String> =
+        Collections.synchronizedSet(mutableSetOf())
 
-    // Strictly RAM-only image state (never written to disk or gallery)
     private var capturedJpegBytes: ByteArray? = null
     private var capturedPreviewBitmap: Bitmap? = null
     private var viewedBitmap: Bitmap? = null
@@ -111,7 +113,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // BLOCK SCREENSHOTS, SCREEN RECORDING & RECENT APPS PREVIEW
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
             WindowManager.LayoutParams.FLAG_SECURE
@@ -160,6 +161,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (isBusy) return
                 when {
                     viewerContainer.visibility == View.VISIBLE -> closeAndWipeViewer()
                     previewContainer.visibility == View.VISIBLE -> {
@@ -200,10 +202,10 @@ class MainActivity : AppCompatActivity() {
                 bars.bottom + dp(18)
             )
             receiveContainer.setPadding(
-                dp(20),
-                bars.top + dp(16),
-                dp(20),
-                bars.bottom + dp(20)
+                0,
+                bars.top + dp(8),
+                0,
+                bars.bottom + dp(16)
             )
             viewerTopBar.setPadding(
                 viewerTopBar.paddingLeft,
@@ -226,7 +228,6 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // Hidden long-press on OnceSnap logo for advanced server URL edit
         findViewById<View>(R.id.btnBrandHeader).setOnLongClickListener {
             showServerDialog()
             true
@@ -239,6 +240,7 @@ class MainActivity : AppCompatActivity() {
         incomingSnapBanner.setOnClickListener {
             val snap = pendingIncomingSnap ?: return@setOnClickListener
             val pin = activeSessionPin ?: return@setOnClickListener
+            handledSessionSnapIds.add(snap.snapId)
             incomingSnapBanner.visibility = View.GONE
             pendingIncomingSnap = null
             openIncomingSessionSnap(pin, snap)
@@ -260,6 +262,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnFlipCamera.setOnClickListener {
+            if (isCapturing || isBusy) return@setOnClickListener
             it.animate().rotationBy(180f).setDuration(260L).start()
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
@@ -285,6 +288,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnCapture.setOnClickListener {
+            if (isCapturing || isBusy) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             triggerShutterFlash()
             captureInRamOnly()
@@ -300,6 +304,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnSendSnap.setOnClickListener {
+            if (isBusy) return@setOnClickListener
             encryptAndSendSnap()
         }
 
@@ -319,6 +324,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<View>(R.id.btnOpenSnap).setOnClickListener {
+            if (isBusy) return@setOnClickListener
             openReceivedSnap(etSnapCode.text.toString().trim())
         }
 
@@ -395,6 +401,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setLoading(show: Boolean, message: String = "") {
+        isBusy = show
         loadingOverlay.visibility = if (show) View.VISIBLE else View.GONE
         if (message.isNotEmpty()) tvLoadingStatus.text = message
     }
@@ -440,6 +447,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun captureInRamOnly() {
         val capture = imageCapture ?: return
+        isCapturing = true
         setLoading(true, "Capturing in RAM...")
 
         capture.takePicture(
@@ -447,41 +455,46 @@ class MainActivity : AppCompatActivity() {
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     try {
-                        image.use { proxy ->
-                            val buffer = proxy.planes[0].buffer
-                            val rawBytes = ByteArray(buffer.remaining())
-                            buffer.get(rawBytes)
-                            val rotation = proxy.imageInfo.rotationDegrees
+                        val buffer = image.planes[0].buffer
+                        val rawBytes = ByteArray(buffer.remaining())
+                        buffer.get(rawBytes)
+                        val rotation = image.imageInfo.rotationDegrees
 
-                            val rawBitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
-                            Crypto.wipe(rawBytes)
+                        val rawBitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                        Crypto.wipe(rawBytes)
 
-                            if (rawBitmap == null) {
-                                throw IllegalStateException("Could not decode camera frame")
+                        if (rawBitmap == null) {
+                            throw IllegalStateException("Could not decode camera frame")
+                        }
+
+                        val oriented = transformBitmap(
+                            rawBitmap,
+                            rotation.toFloat(),
+                            mirror = (lensFacing == CameraSelector.LENS_FACING_FRONT)
+                        )
+                        if (oriented != rawBitmap) rawBitmap.recycle()
+
+                        val out = ByteArrayOutputStream()
+                        oriented.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                        val compressedBytes = out.toByteArray()
+
+                        runOnUiThread {
+                            isCapturing = false
+                            if (isFinishing || isDestroyed) {
+                                Crypto.wipe(compressedBytes)
+                                oriented.recycle()
+                                return@runOnUiThread
                             }
-
-                            val oriented = transformBitmap(
-                                rawBitmap,
-                                rotation.toFloat(),
-                                mirror = (lensFacing == CameraSelector.LENS_FACING_FRONT)
-                            )
-                            if (oriented != rawBitmap) rawBitmap.recycle()
-
-                            val out = ByteArrayOutputStream()
-                            oriented.compress(Bitmap.CompressFormat.JPEG, 78, out)
-                            val compressedBytes = out.toByteArray()
-
-                            runOnUiThread {
-                                wipeCapturedMemory()
-                                capturedJpegBytes = compressedBytes
-                                capturedPreviewBitmap = oriented
-                                imgCapturedPreview.setImageBitmap(oriented)
-                                setLoading(false)
-                                showScreen(previewContainer)
-                            }
+                            wipeCapturedMemory()
+                            capturedJpegBytes = compressedBytes
+                            capturedPreviewBitmap = oriented
+                            imgCapturedPreview.setImageBitmap(oriented)
+                            setLoading(false)
+                            showScreen(previewContainer)
                         }
                     } catch (e: Exception) {
                         runOnUiThread {
+                            isCapturing = false
                             setLoading(false)
                             Toast.makeText(
                                 this@MainActivity,
@@ -489,11 +502,14 @@ class MainActivity : AppCompatActivity() {
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
+                    } finally {
+                        image.close()
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
                     runOnUiThread {
+                        isCapturing = false
                         setLoading(false)
                         Toast.makeText(
                             this@MainActivity,
@@ -586,10 +602,7 @@ class MainActivity : AppCompatActivity() {
 
         tvCode.text = shareCode
 
-        val shareText = "Open my One-Time Snap in OnceSnap app:
-$shareCode
-
-Tap link: oncesnap://view?c=$shareCode"
+        val shareText = "Open my One-Time Snap in OnceSnap app:\n$shareCode\n\nTap link: oncesnap://view?c=$shareCode"
 
         btnShare.setOnClickListener {
             val intent = Intent(Intent.ACTION_SEND).apply {
@@ -613,9 +626,6 @@ Tap link: oncesnap://view?c=$shareCode"
         dialog.show()
     }
 
-    // =========================================================================
-    // LIVE SESSION DIALOG & MID-SESSION ISOLATION
-    // =========================================================================
     private fun showSessionDialog() {
         val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_session, null)
         val dialog = AlertDialog.Builder(this)
@@ -734,6 +744,7 @@ Tap link: oncesnap://view?c=$shareCode"
     private fun activateSessionState(pin: String, joinedAt: Long) {
         sessionPollJob?.cancel()
         pendingIncomingSnap = null
+        handledSessionSnapIds.clear()
         incomingSnapBanner.visibility = View.GONE
 
         activeSessionPin = pin
@@ -744,12 +755,13 @@ Tap link: oncesnap://view?c=$shareCode"
         val dbUrl = Config.getDatabaseUrl(this)
         sessionPollJob = lifecycleScope.launch {
             while (isActive && activeSessionPin == pin) {
-                if (viewerContainer.visibility != View.VISIBLE) {
+                if (!isBusy && viewerContainer.visibility != View.VISIBLE) {
                     val incoming = SnapRepository.pollLatestSessionSnap(
                         baseUrl = dbUrl,
                         pin = pin,
                         myDeviceId = ephemeralDeviceId,
-                        joinedAt = sessionJoinedAt
+                        joinedAt = sessionJoinedAt,
+                        alreadyHandledIds = handledSessionSnapIds
                     )
                     if (incoming != null && incoming.snapId != pendingIncomingSnap?.snapId) {
                         pendingIncomingSnap = incoming
@@ -767,6 +779,7 @@ Tap link: oncesnap://view?c=$shareCode"
         activeSessionPin = null
         sessionJoinedAt = 0L
         pendingIncomingSnap = null
+        handledSessionSnapIds.clear()
         incomingSnapBanner.visibility = View.GONE
         tvSessionStatus.text = "Live Session"
         tvSessionStatus.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
@@ -801,9 +814,6 @@ Tap link: oncesnap://view?c=$shareCode"
         }
     }
 
-    // =========================================================================
-    // DIRECT CODE VIEW-ONCE (UNLIMITED VIEWING TIME UNTIL CLOSED)
-    // =========================================================================
     private fun openReceivedSnap(rawInput: String) {
         val dbUrl = Config.getDatabaseUrl(this)
         val cleaned = extractCode(rawInput)
@@ -847,8 +857,7 @@ Tap link: oncesnap://view?c=$shareCode"
         val trimmed = input.trim()
         val marker = "oncesnap://view?c="
         if (trimmed.contains(marker)) {
-            return trimmed.substringAfter(marker).substringBefore(" ").substringBefore("
-").trim()
+            return trimmed.substringAfter(marker).substringBefore(" ").substringBefore("\n").trim()
         }
         return trimmed.lines().firstOrNull { it.contains("-") }?.trim() ?: trimmed
     }
@@ -899,7 +908,6 @@ Tap link: oncesnap://view?c=$shareCode"
 
     override fun onPause() {
         super.onPause()
-        // If user switches apps, opens notification shade to record, or locks phone while viewing, wipe immediately!
         if (viewerContainer.visibility == View.VISIBLE) {
             closeAndWipeViewer()
         }
