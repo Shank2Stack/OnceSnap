@@ -760,10 +760,12 @@ class MainActivity : AppCompatActivity() {
                         baseUrl = dbUrl,
                         pin = pin,
                         myDeviceId = ephemeralDeviceId,
-                        joinedAt = sessionJoinedAt,
-                        alreadyHandledIds = handledSessionSnapIds
+                        joinedAt = sessionJoinedAt
                     )
-                    if (incoming != null && incoming.snapId != pendingIncomingSnap?.snapId) {
+                    if (incoming != null &&
+                        !handledSessionSnapIds.contains(incoming.snapId) &&
+                        incoming.snapId != pendingIncomingSnap?.snapId
+                    ) {
                         pendingIncomingSnap = incoming
                         incomingSnapBanner.visibility = View.VISIBLE
                     }
