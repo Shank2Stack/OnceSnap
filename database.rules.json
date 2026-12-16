@@ -1,0 +1,20 @@
+{
+  "rules": {
+    "snaps": {
+      ".read": false,
+      ".write": false,
+      "$snapId": {
+        ".read": true,
+        ".write": "(!data.exists() && newData.exists() && newData.hasChildren(['d', 't']) && newData.child('d').isString() && newData.child('d').val().length < 5000000) || (data.exists() && !newData.exists())"
+      }
+    },
+    "sessions": {
+      ".read": false,
+      ".write": false,
+      "$pin": {
+        ".read": true,
+        ".write": true
+      }
+    }
+  }
+}
