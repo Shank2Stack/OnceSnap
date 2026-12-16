@@ -14,6 +14,10 @@ import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.CountDownTimer
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -24,6 +28,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -38,6 +43,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.*
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -52,6 +58,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ExecutorService
@@ -59,6 +66,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
+
+    enum class CameraMode { PHOTO, VIDEO, SHORT_SNAP }
 
     private lateinit var cameraContainer: FrameLayout
     private lateinit var previewContainer: FrameLayout
@@ -71,10 +80,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusRing: View
     private lateinit var shutterFlash: View
     private lateinit var btnCapture: FrameLayout
+    private lateinit var captureInnerCircle: View
+    private lateinit var captureProgressRing: ProgressBar
     private lateinit var btnFlash: ImageButton
     private lateinit var btnFlipCamera: ImageButton
     private lateinit var tvSessionStatus: TextView
     private lateinit var incomingSnapBanner: LinearLayout
+
+    // New controls for Timer, Modes, Video
+    private lateinit var btnTimer: ImageButton
+    private lateinit var tvTimerCountdown: TextView
+    private lateinit var modePhoto: TextView
+    private lateinit var modeVideo: TextView
+    private lateinit var modeShortSnap: TextView
+    private lateinit var tvRecordDuration: TextView
+    private lateinit var recordIndicator: View
 
     private lateinit var imgCapturedPreview: ImageView
     private lateinit var btnSendSnap: MaterialButton
@@ -83,11 +103,20 @@ class MainActivity : AppCompatActivity() {
 
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
+    private var currentMode = CameraMode.PHOTO
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var flashEnabled = false
     private var isCapturing = false
     private var isBusy = false
     private lateinit var cameraExecutor: ExecutorService
+
+    private var timerSeconds = 0 // 0 = off, 3, 10
+    private var isRecordingShortSnap = false
+    private var shortSnapHandler = Handler(Looper.getMainLooper())
+    private var shortSnapStartTime = 0L
+    private var countdownTimer: CountDownTimer? = null
 
     private val ephemeralDeviceId: String = UUID.randomUUID().toString()
 
@@ -102,13 +131,13 @@ class MainActivity : AppCompatActivity() {
     private var capturedPreviewBitmap: Bitmap? = null
     private var viewedBitmap: Bitmap? = null
 
-    private val cameraPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
+    private val permissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        if (permissions[Manifest.permission.CAMERA] == true) {
             startCamera()
         } else {
-            Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Permissions required", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -126,8 +155,9 @@ class MainActivity : AppCompatActivity() {
         applyWindowInsets()
         setupBackNavigation()
         setupClickListeners()
-        checkCameraPermissionAndStart()
+        checkPermissionsAndStart()
         handleDeepLink(intent)
+        updateModeSelectionUI()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -147,10 +177,20 @@ class MainActivity : AppCompatActivity() {
         focusRing = findViewById(R.id.focusRing)
         shutterFlash = findViewById(R.id.shutterFlash)
         btnCapture = findViewById(R.id.btnCapture)
+        captureInnerCircle = findViewById(R.id.captureInnerCircle)
+        captureProgressRing = findViewById(R.id.captureProgressRing)
         btnFlash = findViewById(R.id.btnFlash)
         btnFlipCamera = findViewById(R.id.btnFlipCamera)
         tvSessionStatus = findViewById(R.id.tvSessionStatus)
         incomingSnapBanner = findViewById(R.id.incomingSnapBanner)
+
+        btnTimer = findViewById(R.id.btnTimer)
+        tvTimerCountdown = findViewById(R.id.tvTimerCountdown)
+        modePhoto = findViewById(R.id.modePhoto)
+        modeVideo = findViewById(R.id.modeVideo)
+        modeShortSnap = findViewById(R.id.modeShortSnap)
+        tvRecordDuration = findViewById(R.id.tvRecordDuration)
+        recordIndicator = findViewById(R.id.recordIndicator)
 
         imgCapturedPreview = findViewById(R.id.imgCapturedPreview)
         btnSendSnap = findViewById(R.id.btnSendSnap)
@@ -248,7 +288,7 @@ class MainActivity : AppCompatActivity() {
 
         btnFlash.setOnClickListener {
             if (camera?.cameraInfo?.hasFlashUnit() != true) {
-                Toast.makeText(this, "Flash not available on this camera", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Flash not available", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             flashEnabled = !flashEnabled
@@ -261,8 +301,18 @@ class MainActivity : AppCompatActivity() {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
 
+        btnTimer.setOnClickListener {
+            timerSeconds = when (timerSeconds) {
+                0 -> 3
+                3 -> 10
+                else -> 0
+            }
+            updateTimerUI()
+            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        }
+
         btnFlipCamera.setOnClickListener {
-            if (isCapturing || isBusy) return@setOnClickListener
+            if (isCapturing || isBusy || activeRecording != null) return@setOnClickListener
             it.animate().rotationBy(180f).setDuration(260L).start()
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
@@ -275,23 +325,47 @@ class MainActivity : AppCompatActivity() {
             startCamera()
         }
 
+        // Mode Switching
+        modePhoto.setOnClickListener { switchMode(CameraMode.PHOTO) }
+        modeVideo.setOnClickListener { switchMode(CameraMode.VIDEO) }
+        modeShortSnap.setOnClickListener { switchMode(CameraMode.SHORT_SNAP) }
+
+        // Touch handling for Shutter (Short Snap long-press, Video tap, Photo timer/tap)
         btnCapture.setOnTouchListener { v, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    v.animate().scaleX(0.88f).scaleY(0.88f).setDuration(100L).start()
+                    v.animate().scaleX(0.85f).scaleY(0.85f).setDuration(100L).start()
+                    if (currentMode == CameraMode.SHORT_SNAP && !isCapturing && !isBusy) {
+                        isRecordingShortSnap = true
+                        shortSnapStartTime = System.currentTimeMillis()
+                        shortSnapHandler.postDelayed({
+                            if (isRecordingShortSnap) {
+                                startShortVideoRecording()
+                            }
+                        }, 500L)
+                    }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+                    if (currentMode == CameraMode.SHORT_SNAP) {
+                        isRecordingShortSnap = false
+                        shortSnapHandler.removeCallbacksAndMessages(null)
+                        if (activeRecording != null) {
+                            stopVideoRecording()
+                        } else if (System.currentTimeMillis() - shortSnapStartTime < 500L) {
+                            // If user just tapped in Short Snap mode, take a quick photo
+                            executeCaptureAction()
+                        }
+                    } else if (event.action == MotionEvent.ACTION_UP && currentMode != CameraMode.SHORT_SNAP) {
+                        if (currentMode == CameraMode.VIDEO && activeRecording != null) {
+                            stopVideoRecording()
+                        } else {
+                            executeCaptureAction()
+                        }
+                    }
                 }
             }
-            false
-        }
-
-        btnCapture.setOnClickListener {
-            if (isCapturing || isBusy) return@setOnClickListener
-            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            triggerShutterFlash()
-            captureInRamOnly()
+            true
         }
 
         findViewById<View>(R.id.btnSwitchToOpen).setOnClickListener {
@@ -332,6 +406,80 @@ class MainActivity : AppCompatActivity() {
             it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             closeAndWipeViewer()
         }
+    }
+
+    private fun updateTimerUI() {
+        btnTimer.setImageResource(
+            when (timerSeconds) {
+                3 -> R.drawable.ic_timer_3
+                10 -> R.drawable.ic_timer_10
+                else -> R.drawable.ic_timer_off
+            }
+        )
+        btnTimer.setColorFilter(
+            if (timerSeconds > 0) ContextCompat.getColor(this, R.color.amber_orange)
+            else ContextCompat.getColor(this, R.color.text_secondary)
+        )
+    }
+
+    private fun switchMode(mode: CameraMode) {
+        if (isCapturing || isBusy || activeRecording != null) return
+        currentMode = mode
+        updateModeSelectionUI()
+        btnCapture.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    private fun updateModeSelectionUI() {
+        val selectedColor = ContextCompat.getColor(this, R.color.amber_orange)
+        val defaultColor = ContextCompat.getColor(this, R.color.text_secondary)
+
+        modePhoto.setTextColor(if (currentMode == CameraMode.PHOTO) selectedColor else defaultColor)
+        modeVideo.setTextColor(if (currentMode == CameraMode.VIDEO) selectedColor else defaultColor)
+        modeShortSnap.setTextColor(if (currentMode == CameraMode.SHORT_SNAP) selectedColor else defaultColor)
+
+        when (currentMode) {
+            CameraMode.PHOTO -> {
+                captureInnerCircle.setBackgroundResource(R.drawable.shutter_inner_photo)
+                btnTimer.visibility = View.VISIBLE
+            }
+            CameraMode.VIDEO -> {
+                captureInnerCircle.setBackgroundResource(R.drawable.shutter_inner_video)
+                btnTimer.visibility = View.GONE
+            }
+            CameraMode.SHORT_SNAP -> {
+                captureInnerCircle.setBackgroundResource(R.drawable.shutter_inner_short_snap)
+                btnTimer.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun executeCaptureAction() {
+        if (isCapturing || isBusy) return
+
+        if (timerSeconds > 0) {
+            startCountdown(timerSeconds) {
+                if (currentMode == CameraMode.VIDEO) startVideoRecording() else captureInRamOnly()
+            }
+        } else {
+            if (currentMode == CameraMode.VIDEO) startVideoRecording() else captureInRamOnly()
+        }
+    }
+
+    private fun startCountdown(seconds: Int, onFinish: () -> Unit) {
+        tvTimerCountdown.visibility = View.VISIBLE
+        countdownTimer?.cancel()
+        countdownTimer = object : CountDownTimer((seconds * 1000).toLong(), 1000) {
+            override fun onTick(millisUntilFinished: Long) {
+                val sec = (millisUntilFinished / 1000 + 1).toInt()
+                tvTimerCountdown.text = sec.toString()
+                btnCapture.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+
+            override fun onFinish() {
+                tvTimerCountdown.visibility = View.GONE
+                onFinish()
+            }
+        }.start()
     }
 
     private fun triggerFocusAt(x: Float, y: Float) {
@@ -406,14 +554,9 @@ class MainActivity : AppCompatActivity() {
         if (message.isNotEmpty()) tvLoadingStatus.text = message
     }
 
-    private fun checkCameraPermissionAndStart() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            startCamera()
-        } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
+    private fun checkPermissionsAndStart() {
+        val required = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+        permissionsLauncher.launch(required)
     }
 
     private fun startCamera() {
@@ -430,13 +573,18 @@ class MainActivity : AppCompatActivity() {
                 )
                 .build()
 
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(Quality.HD))
+                .build()
+            videoCapture = VideoCapture.withOutput(recorder)
+
             val cameraSelector = CameraSelector.Builder()
                 .requireLensFacing(lensFacing)
                 .build()
 
             try {
                 cameraProvider.unbindAll()
-                camera = cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageCapture)
+                camera = cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageCapture, videoCapture)
                 val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
                 btnFlash.alpha = if (hasFlash) 1f else 0.4f
             } catch (e: Exception) {
@@ -448,6 +596,7 @@ class MainActivity : AppCompatActivity() {
     private fun captureInRamOnly() {
         val capture = imageCapture ?: return
         isCapturing = true
+        triggerShutterFlash()
         setLoading(true, "Capturing in RAM...")
 
         capture.takePicture(
@@ -522,404 +671,85 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun transformBitmap(source: Bitmap, rotationDegrees: Float, mirror: Boolean): Bitmap {
-        val maxDim = 1280f
-        val scale = minOf(1f, maxDim / maxOf(source.width, source.height))
-        val matrix = Matrix().apply {
-            if (scale < 1f) postScale(scale, scale)
-            if (rotationDegrees != 0f) postRotate(rotationDegrees)
-            if (mirror) postScale(-1f, 1f)
-        }
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    @SuppressLint("MissingPermission")
+    private fun startVideoRecording() {
+        val videoCap = videoCapture ?: return
+        val outputOptions = FileOutputOptions.Builder(
+            File(cacheDir, "snap_video_${System.currentTimeMillis()}.mp4")
+        ).build()
+
+        recordIndicator.visibility = View.VISIBLE
+        tvRecordDuration.visibility = View.VISIBLE
+        tvRecordDuration.text = "00:00"
+
+        activeRecording = videoCap.output
+            .prepareRecording(this, outputOptions)
+            .withAudioEnabled()
+            .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
+                if (recordEvent is VideoRecordEvent.Status) {
+                    val stats = recordEvent.recordingStats
+                    val durationSec = stats.recordedDurationNanos / 1_000_000_000
+                    val minutes = durationSec / 60
+                    val seconds = durationSec % 60
+                    tvRecordDuration.text = String.format("%02d:%02d", minutes, seconds)
+                } else if (recordEvent is VideoRecordEvent.Finalize) {
+                    recordIndicator.visibility = View.GONE
+                    tvRecordDuration.visibility = View.GONE
+                    if (!recordEvent.hasError()) {
+                        processRecordedVideo(recordEvent.outputResults.outputUri)
+                    } else {
+                        Toast.makeText(this, "Recording error", Toast.LENGTH_SHORT).show()
+                    }
+                    activeRecording = null
+                }
+            }
     }
 
-    private fun encryptAndSendSnap() {
-        val dbUrl = Config.getDatabaseUrl(this)
-        val bytesToSend = capturedJpegBytes ?: return
-        val sessionPin = activeSessionPin
+    @SuppressLint("MissingPermission")
+    private fun startShortVideoRecording() {
+        val videoCap = videoCapture ?: return
+        val outputOptions = FileOutputOptions.Builder(
+            File(cacheDir, "short_snap_${System.currentTimeMillis()}.mp4")
+        ).build()
 
-        setLoading(true, "Encrypting in RAM...")
+        recordIndicator.visibility = View.VISIBLE
+        tvRecordDuration.visibility = View.VISIBLE
+        tvRecordDuration.text = "Short Snap"
 
-        lifecycleScope.launch {
-            try {
-                if (sessionPin != null) {
-                    withContext(Dispatchers.Default) {
-                        val encrypted = Crypto.encrypt(bytesToSend)
-                        SnapRepository.sendSnapToSession(
-                            baseUrl = dbUrl,
-                            pin = sessionPin,
-                            senderId = ephemeralDeviceId,
-                            cipherBase64 = encrypted.cipherBase64,
-                            keyBase64Url = encrypted.keyBase64Url
-                        )
+        activeRecording = videoCap.output
+            .prepareRecording(this, outputOptions)
+            .withAudioEnabled()
+            .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
+                if (recordEvent is VideoRecordEvent.Finalize) {
+                    recordIndicator.visibility = View.GONE
+                    tvRecordDuration.visibility = View.GONE
+                    if (!recordEvent.hasError()) {
+                        processRecordedVideo(recordEvent.outputResults.outputUri)
                     }
+                    activeRecording = null
+                }
+            }
+    }
+
+    private fun stopVideoRecording() {
+        activeRecording?.stop()
+        activeRecording = null
+    }
+
+    private fun processRecordedVideo(uri: Uri) {
+        setLoading(true, "Processing video...")
+        lifecycleScope.launch(Dispatchers.Default) {
+            try {
+                val file = File(uri.path ?: return@launch)
+                val bytes = file.readBytes()
+                withContext(Dispatchers.Main) {
                     wipeCapturedMemory()
+                    capturedJpegBytes = bytes
+                    imgCapturedPreview.setImageResource(R.drawable.ic_video_preview_thumb)
                     setLoading(false)
-                    showScreen(cameraContainer)
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Sent to Session #$sessionPin (0 copies saved)",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                } else {
-                    val shareCode = withContext(Dispatchers.Default) {
-                        val encrypted = Crypto.encrypt(bytesToSend)
-                        val snapId = SnapRepository.uploadEncryptedSnap(dbUrl, encrypted.cipherBase64)
-                        "$snapId-${encrypted.keyBase64Url}"
-                    }
-                    wipeCapturedMemory()
+                    showScreen(previewContainer)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
                     setLoading(false)
-                    showScreen(cameraContainer)
-                    showCustomShareDialog(shareCode)
-                }
-            } catch (e: Exception) {
-                setLoading(false)
-                Toast.makeText(
-                    this@MainActivity,
-                    "Failed: ${e.message}",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-    }
-
-    private fun showCustomShareDialog(shareCode: String) {
-        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_share_snap, null)
-        val dialog = AlertDialog.Builder(this)
-            .setView(dialogView)
-            .setCancelable(true)
-            .create()
-
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-        }
-
-        val tvCode = dialogView.findViewById<TextView>(R.id.tvDialogCode)
-        val btnShare = dialogView.findViewById<MaterialButton>(R.id.btnDialogShare)
-        val btnCopy = dialogView.findViewById<MaterialButton>(R.id.btnDialogCopy)
-        val btnDone = dialogView.findViewById<MaterialButton>(R.id.btnDialogDone)
-
-        tvCode.text = shareCode
-
-        btnShare.setOnClickListener {
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, shareCode)
-            }
-            startActivity(Intent.createChooser(intent, "Send One-Time Snap"))
-            dialog.dismiss()
-        }
-
-        btnCopy.setOnClickListener {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("OnceSnap Code", shareCode))
-            Toast.makeText(this, "Code copied", Toast.LENGTH_SHORT).show()
-        }
-
-        btnDone.setOnClickListener {
-            dialog.dismiss()
-        }
-
-        dialog.show()
-    }
-
-    private fun showSessionDialog() {
-        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_session, null)
-        val dialog = AlertDialog.Builder(this)
-            .setView(dialogView)
-            .setCancelable(true)
-            .create()
-
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
-        }
-
-        val activeBox = dialogView.findViewById<LinearLayout>(R.id.layoutActiveSessionBox)
-        val joinBox = dialogView.findViewById<LinearLayout>(R.id.layoutJoinSessionBox)
-        val tvActivePin = dialogView.findViewById<TextView>(R.id.tvActivePin)
-        val etPin = dialogView.findViewById<EditText>(R.id.etSessionPin)
-
-        val currentPin = activeSessionPin
-        if (currentPin != null) {
-            activeBox.visibility = View.VISIBLE
-            joinBox.visibility = View.GONE
-            tvActivePin.text = currentPin
-        } else {
-            activeBox.visibility = View.GONE
-            joinBox.visibility = View.VISIBLE
-        }
-
-        dialogView.findViewById<MaterialButton>(R.id.btnCreateNewSession).setOnClickListener {
-            dialog.dismiss()
-            startNewLiveSession()
-        }
-
-        dialogView.findViewById<MaterialButton>(R.id.btnJoinExistingSession).setOnClickListener {
-            val pin = etPin.text.toString().trim()
-            if (pin.length != 6) {
-                Toast.makeText(this, "Enter 6-digit Session PIN", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            dialog.dismiss()
-            joinExistingLiveSession(pin)
-        }
-
-        dialogView.findViewById<MaterialButton>(R.id.btnShareSessionPin).setOnClickListener {
-            val pinToShare = activeSessionPin ?: return@setOnClickListener
-            val msg = "Join my private OnceSnap Live Session with PIN: $pinToShare"
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, msg)
-            }
-            startActivity(Intent.createChooser(intent, "Invite to Session"))
-        }
-
-        dialogView.findViewById<MaterialButton>(R.id.btnLeaveSession).setOnClickListener {
-            leaveLiveSession()
-            dialog.dismiss()
-            Toast.makeText(this, "Session ended & wiped", Toast.LENGTH_SHORT).show()
-        }
-
-        dialogView.findViewById<MaterialButton>(R.id.btnCloseSessionDialog).setOnClickListener {
-            dialog.dismiss()
-        }
-
-        dialog.show()
-    }
-
-    private fun startNewLiveSession() {
-        val dbUrl = Config.getDatabaseUrl(this)
-        setLoading(true, "Creating private session...")
-
-        lifecycleScope.launch {
-            try {
-                val res = SnapRepository.createLiveSession(dbUrl, ephemeralDeviceId)
-                activateSessionState(res.pin, res.joinedAt)
-                setLoading(false)
-                Toast.makeText(
-                    this@MainActivity,
-                    "Session #${res.pin} active",
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                setLoading(false)
-                Toast.makeText(this@MainActivity, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun joinExistingLiveSession(pin: String) {
-        val dbUrl = Config.getDatabaseUrl(this)
-        setLoading(true, "Joining session...")
-
-        lifecycleScope.launch {
-            try {
-                val res = SnapRepository.joinLiveSession(dbUrl, pin, ephemeralDeviceId)
-                activateSessionState(res.pin, res.joinedAt)
-                setLoading(false)
-                if (res.isolatedNewSession) {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Session busy — started fresh isolated Session #${res.pin}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Joined Session #${res.pin} (Past snaps hidden)",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            } catch (e: Exception) {
-                setLoading(false)
-                Toast.makeText(this@MainActivity, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    private fun activateSessionState(pin: String, joinedAt: Long) {
-        sessionPollJob?.cancel()
-        pendingIncomingSnap = null
-        handledSessionSnapIds.clear()
-        incomingSnapBanner.visibility = View.GONE
-
-        activeSessionPin = pin
-        sessionJoinedAt = joinedAt
-        tvSessionStatus.text = "Session #$pin"
-        tvSessionStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_green))
-
-        val dbUrl = Config.getDatabaseUrl(this)
-        sessionPollJob = lifecycleScope.launch {
-            while (isActive && activeSessionPin == pin) {
-                if (!isBusy && viewerContainer.visibility != View.VISIBLE) {
-                    val incoming = SnapRepository.pollLatestSessionSnap(
-                        baseUrl = dbUrl,
-                        pin = pin,
-                        myDeviceId = ephemeralDeviceId,
-                        joinedAt = sessionJoinedAt
-                    )
-                    if (incoming != null &&
-                        !handledSessionSnapIds.contains(incoming.snapId) &&
-                        incoming.snapId != pendingIncomingSnap?.snapId
-                    ) {
-                        pendingIncomingSnap = incoming
-                        incomingSnapBanner.visibility = View.VISIBLE
-                    }
-                }
-                delay(2200L)
-            }
-        }
-    }
-
-    private fun leaveLiveSession() {
-        sessionPollJob?.cancel()
-        sessionPollJob = null
-        activeSessionPin = null
-        sessionJoinedAt = 0L
-        pendingIncomingSnap = null
-        handledSessionSnapIds.clear()
-        incomingSnapBanner.visibility = View.GONE
-        tvSessionStatus.text = "Live Session"
-        tvSessionStatus.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
-    }
-
-    private fun openIncomingSessionSnap(pin: String, snap: SnapRepository.IncomingSessionSnap) {
-        val dbUrl = Config.getDatabaseUrl(this)
-        setLoading(true, "Opening & deleting from server...")
-
-        lifecycleScope.launch {
-            try {
-                val bitmap = withContext(Dispatchers.Default) {
-                    val cipherBase64 = SnapRepository.fetchAndBurnSessionSnap(dbUrl, pin, snap.snapId)
-                    val plainBytes = Crypto.decrypt(cipherBase64, snap.keyBase64Url)
-                    val decoded = BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size)
-                    Crypto.wipe(plainBytes)
-                    decoded ?: throw IllegalStateException("Could not decode image")
-                }
-
-                viewedBitmap = bitmap
-                imgReceivedSnap.setImageBitmap(bitmap)
-                setLoading(false)
-                showScreen(viewerContainer)
-            } catch (e: Exception) {
-                setLoading(false)
-                Toast.makeText(
-                    this@MainActivity,
-                    e.message ?: "Photo unavailable",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-    }
-
-    private fun openReceivedSnap(rawInput: String) {
-        val dbUrl = Config.getDatabaseUrl(this)
-        val cleaned = extractCode(rawInput)
-        val parts = cleaned.split("-", limit = 2)
-        if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
-            Toast.makeText(this, "Invalid Snap Code format", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val snapId = parts[0].trim()
-        val keyBase64Url = parts[1].trim()
-        setLoading(true, "Opening & deleting from server...")
-
-        lifecycleScope.launch {
-            try {
-                val bitmap = withContext(Dispatchers.Default) {
-                    val cipherBase64 = SnapRepository.fetchAndBurnSnap(dbUrl, snapId)
-                    val plainBytes = Crypto.decrypt(cipherBase64, keyBase64Url)
-                    val decoded = BitmapFactory.decodeByteArray(plainBytes, 0, plainBytes.size)
-                    Crypto.wipe(plainBytes)
-                    decoded ?: throw IllegalStateException("Could not decode image")
-                }
-
-                etSnapCode.setText("")
-                viewedBitmap = bitmap
-                imgReceivedSnap.setImageBitmap(bitmap)
-                setLoading(false)
-                showScreen(viewerContainer)
-            } catch (e: Exception) {
-                setLoading(false)
-                Toast.makeText(
-                    this@MainActivity,
-                    e.message ?: "Could not open snap",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
-    }
-
-    private fun extractCode(input: String): String {
-        val trimmed = input.trim()
-        val marker = "oncesnap://view?c="
-        if (trimmed.contains(marker)) {
-            return trimmed.substringAfter(marker).substringBefore(" ").substringBefore("\n").trim()
-        }
-        return trimmed.lines().firstOrNull { it.contains("-") }?.trim() ?: trimmed
-    }
-
-    private fun closeAndWipeViewer() {
-        imgReceivedSnap.setImageDrawable(null)
-        viewedBitmap?.recycle()
-        viewedBitmap = null
-        showScreen(cameraContainer)
-        Toast.makeText(this, "Photo closed & wiped forever", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun wipeCapturedMemory() {
-        imgCapturedPreview.setImageDrawable(null)
-        Crypto.wipe(capturedJpegBytes)
-        capturedJpegBytes = null
-        capturedPreviewBitmap?.recycle()
-        capturedPreviewBitmap = null
-    }
-
-    private fun showServerDialog() {
-        val input = EditText(this).apply {
-            hint = "https://ohsnap-a06f8-default-rtdb.firebaseio.com"
-            setText(Config.getDatabaseUrl(this@MainActivity))
-            setPadding(48, 32, 48, 32)
-        }
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Server URL")
-            .setMessage("Pre-configured with OHSNAP Firebase URL.")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ ->
-                val url = input.text.toString().trim()
-                if (url.startsWith("https://")) {
-                    Config.saveDatabaseUrl(this, url)
-                    Toast.makeText(this, "Server URL updated", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .setNegativeButton("Close", null)
-            .create()
-
-        dialog.window?.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE
-        )
-        dialog.show()
-    }
-
-    override fun onPause() {
-        super.onPause()
-        if (viewerContainer.visibility == View.VISIBLE) {
-            closeAndWipeViewer()
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        sessionPollJob?.cancel()
-        wipeCapturedMemory()
-        imgReceivedSnap.setImageDrawable(null)
-        viewedBitmap?.recycle()
-        viewedBitmap = null
-        cameraExecutor.shutdown()
-    }
-}
+                    Toast.makeText(this@MainActivity, "Failed:
